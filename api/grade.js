@@ -27,13 +27,17 @@ module.exports = async (req, res) => {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({ contents: [{ parts: [{ text: task }] }], generationConfig: { responseMimeType: "application/json" } })
+      signal: AbortSignal.timeout(50000),
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: task }] }],
+        generationConfig: { responseMimeType: "application/json", thinkingConfig: { thinkingLevel: "low" } }
+      })
     });
     const data = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: (data.error && data.error.message) || "Gemini request failed." });
     const text = data.candidates[0].content.parts.map((p) => p.text || "").join("");
     return res.status(200).json(JSON.parse(text));
   } catch (err) {
-    return res.status(502).json({ error: "Could not read Gemini's reply." });
+    return res.status(502).json({ error: err.name === "TimeoutError" ? "Gemini took too long." : "Could not read Gemini's reply." });
   }
 };

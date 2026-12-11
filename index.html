@@ -136,11 +136,7 @@
   </main>
 
   <script>
-    // Questions load from this sheet. Share it as "Anyone with the link: Viewer".
-    const SHEET_ID = "1vpc_YnjfVYVnPM6sTPOyRvkJ_reqY-PRDc9Rqd3ZqqY";
-    const SHEET_GID = "0";
-
-    let state = {
+        let state = {
       questions: [],
       responses: {},
       submitted: false,
@@ -154,23 +150,51 @@
       const status = document.getElementById("keyStatus");
       const missing = state.questions.filter((q) => q.type === "Matching" || !q.answer.length);
       if (!missing.length) return;
-      status.textContent = `Gemini is answering ${missing.length} questions...`;
-      try {
+      // Small groups, so answers appear as they arrive and one slow reply cannot hold up the rest.
+      const started = Date.now();
+      let done = 0;
+      const progress = () => {
+        status.textContent = `Gemini answered ${done} of ${missing.length} (${Math.round((Date.now() - started) / 1000)}s)...`;
+      };
+      const clock = setInterval(progress, 1000);
+      progress();
+
+      const solveGroup = async (group) => {
         const res = await fetch("/api/grade", {
           method: "POST",
           signal: AbortSignal.timeout(60000),
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: "solve", items: missing.map((q) => ({ id: q.uid, type: q.type, question: q.question, choices: q.choices })) })
+          body: JSON.stringify({ mode: "solve", items: group.map((q) => ({ id: q.uid, type: q.type, question: q.question, choices: q.choices })) })
         });
         const data = await res.json().catch(() => null);
         if (!res.ok || !Array.isArray(data)) throw new Error((data && data.error) || `HTTP ${res.status}`);
-        data.forEach((r) => { state.solved[r.id] = [].concat(r.answers ?? []).map(String); });
-        const left = missing.filter((q) => !(state.solved[q.uid] || []).length).length;
-        status.textContent = left ? `Gemini skipped ${left} questions. Reload to try again.` : "Gemini answered the rest. It can be wrong, so check your notes.";
-        render();
-      } catch (err) {
-        status.textContent = `Gemini could not answer: ${err.message}. Reload to try again.`;
+        return data;
+      };
+
+      let problem = "";
+      for (let i = 0; i < missing.length; i += 4) {
+        const group = missing.slice(i, i + 4);
+        try {
+          let data;
+          try { data = await solveGroup(group); }
+          catch (err) {
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            data = await solveGroup(group);
+          }
+          data.forEach((r) => { state.solved[r.id] = [].concat(r.answers ?? []).map(String); });
+          done += group.filter((q) => (state.solved[q.uid] || []).length).length;
+          if (state.reveal) render();
+        } catch (err) {
+          problem = err.name === "TimeoutError" ? "no reply after 60 seconds" : err.message;
+          break;
+        }
       }
+      clearInterval(clock);
+      status.textContent = problem
+        ? `Gemini stopped at ${done} of ${missing.length}: ${problem}. Reload to try again.`
+        : done < missing.length
+          ? `Gemini answered ${done} of ${missing.length}. Reload to try again.`
+          : "Gemini answered the rest. It can be wrong, so check your notes.";
     }
 
     // Fills one card with its answer: sheet answer first, otherwise Gemini's.
@@ -200,7 +224,7 @@
       }
       const tag = document.createElement("div");
       tag.className = "key-source text-xs text-[#556572] mt-2";
-      tag.textContent = fromSheet ? "Answer from your sheet" : "Answered by Gemini";
+      tag.textContent = fromSheet ? "Answer from your screenshot" : "Answered by Gemini";
       card.appendChild(tag);
     }
 
@@ -711,54 +735,49 @@
       render();
     });
 
-    function loadSheet() {
+    // Each picture in the sheet is read by Gemini, one at a time.
+    async function loadSheet() {
       const box = document.getElementById("questionsContainer");
-      const submit = document.getElementById("submitQuizBtn");
-      submit.disabled = true;
-      submit.style.opacity = "0.5";
-      box.textContent = "Loading questions from your Google Sheet...";
+      const status = document.getElementById("keyStatus");
+      const list = (v) => [].concat(v ?? []).map((x) => String(x).trim()).filter(Boolean);
+      const seen = new Set();
+      const failed = [];
+      let total = 1;
+      box.textContent = "";
 
-      const fail = () => {
-        box.textContent = 'Could not load the sheet. In Google Sheets, press Share, set General access to "Anyone with the link" (Viewer), then reload this page.';
-      };
-      const timer = setTimeout(fail, 10000);
-
-      window.onSheet = (res) => {
-        clearTimeout(timer);
-        if (!res || res.status === "error") return fail();
-        const names = ["Number", "Type", "Question", "Choices", "Answer", "Points"];
-        const labels = res.table.cols.map((c) => String(c.label || "").trim().toLowerCase());
-        const at = names.map((n) => labels.indexOf(n.toLowerCase()));
-        if (at[2] < 0) {
-          box.textContent = "Add these headers to row 1 of the sheet: " + names.join(", ");
-          return;
+      for (let i = 0; i < total; i++) {
+        status.textContent = i ? `Reading image ${i + 1} of ${total}...` : "Reading images from your Google Sheet...";
+        try {
+          const res = await fetch(`/api/extract?i=${i}`, { signal: AbortSignal.timeout(60000) });
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data) throw new Error((data && data.error) || `HTTP ${res.status}`);
+          total = data.total;
+          data.questions.forEach((raw, j) => {
+            const question = String(raw.question || "").trim();
+            const choices = list(raw.choices);
+            const id = [question, ...choices].join("|").toLowerCase().replace(/\s+/g, " ");
+            if (!question || seen.has(id)) return;
+            seen.add(id);
+            state.questions.push({
+              uid: `q_${i}_${j}`, number: String(raw.number || state.questions.length + 1),
+              type: normalizeType(String(raw.type || "")), question, choices,
+              answer: list(raw.answer), points: parseFloat(raw.points) || 1
+            });
+          });
+          state.questions.sort((x, y) => parseFloat(x.number) - parseFloat(y.number));
+          render();
+        } catch (err) {
+          failed.push(`image ${i + 1}: ${err.message}`);
+          if (i === 0) break;
         }
-        const rows = res.table.rows.map((r) => at.map((i, col) => {
-          const cell = i < 0 ? null : r.c[i];
-          const value = cell ? String(cell.v ?? cell.f ?? "") : "";
-          return value.replace(/\r?\n/g, col === 3 || col === 4 ? " | " : " ").replace(/\t/g, " ");
-        }).join("\t"));
-        state.questions = parseTSV([names.join("\t"), ...rows].join("\n"))
-          .sort((x, y) => parseFloat(x.number) - parseFloat(y.number));
-        submit.disabled = false;
-        submit.style.opacity = "1";
-        render();
-        answerAll();
-      };
+      }
 
-      const script = document.createElement("script");
-      script.src = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?gid=${SHEET_GID}&headers=1&tqx=responseHandler:onSheet`;
-      script.onerror = () => { clearTimeout(timer); fail(); };
-      document.body.appendChild(script);
+      const problems = failed.length ? `Could not read ${failed.join("; ")}. Reload to try again.` : "";
+      status.textContent = problems || (total === 0 ? "No images found. In the sheet, use Insert, Image, Image over cells." : "");
+      if (!state.questions.length) return;
+      await answerAll();
+      if (problems) status.textContent = problems;
     }
-
-    document.getElementById("questionsContainer").addEventListener("change", (event) => {
-      if (state.submitted) return;
-      const card = event.target.closest("article");
-      const q = card && state.questions.find((x) => x.uid === card.dataset.uid);
-      if (!q) return;
-      queueGrade(q, event.target.type === "checkbox" ? 2500 : 600);
-    });
 
     document.getElementById("revealBtn").addEventListener("click", () => {
       state.reveal = !state.reveal;
