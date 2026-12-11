@@ -742,6 +742,7 @@
       const list = (v) => [].concat(v ?? []).map((x) => String(x).trim()).filter(Boolean);
       const seen = new Set();
       const failed = [];
+      let saveProblem = "";
       let total = 1;
       box.textContent = "";
 
@@ -752,6 +753,7 @@
           const data = await res.json().catch(() => null);
           if (!res.ok || !data) throw new Error((data && data.error) || `HTTP ${res.status}`);
           total = data.total;
+          if (data.saveError) saveProblem = `Sheet not updated: ${data.saveError}`;
           data.questions.forEach((raw, j) => {
             const question = String(raw.question || "").trim();
             const choices = list(raw.choices);
@@ -776,7 +778,7 @@
       status.textContent = problems || (total === 0 ? "No images found. In the sheet, use Insert, Image, Image over cells." : "");
       if (!state.questions.length) return;
       await answerAll();
-      if (problems) status.textContent = problems;
+      if (problems || saveProblem) status.textContent = [problems, saveProblem].filter(Boolean).join(" ");
     }
 
     document.getElementById("revealBtn").addEventListener("click", () => {
