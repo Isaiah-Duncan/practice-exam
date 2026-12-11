@@ -113,6 +113,13 @@
       </button>
     </div>
 
+    <div class="sticky top-0 z-10 mb-4 py-3 bg-white border-b border-[#c7cdd1] flex flex-wrap items-center justify-between gap-2">
+      <div id="liveScore" class="text-sm font-bold" role="status"></div>
+      <button id="revealBtn" type="button" class="px-5 py-2 text-sm border border-[#c7cdd1] rounded-[3px] cursor-pointer">Hide answers to practice</button>
+    </div>
+
+    <div id="keyStatus" class="mb-6 text-sm text-[#556572]" role="status"></div>
+
     <!-- Questions Container -->
     <div id="questionsContainer" class="space-y-8"></div>
 
@@ -137,8 +144,65 @@
       questions: [],
       responses: {},
       submitted: false,
-      ai: {}
+      ai: {},
+      solved: {},
+      reveal: true
     };
+
+    // Gemini answers every question that has no answer in the sheet, as soon as the sheet loads.
+    async function answerAll() {
+      const status = document.getElementById("keyStatus");
+      const missing = state.questions.filter((q) => q.type === "Matching" || !q.answer.length);
+      if (!missing.length) return;
+      status.textContent = `Gemini is answering ${missing.length} questions...`;
+      try {
+        const res = await fetch("/api/grade", {
+          method: "POST",
+          signal: AbortSignal.timeout(60000),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "solve", items: missing.map((q) => ({ id: q.uid, type: q.type, question: q.question, choices: q.choices })) })
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !Array.isArray(data)) throw new Error((data && data.error) || `HTTP ${res.status}`);
+        data.forEach((r) => { state.solved[r.id] = [].concat(r.answers ?? []).map(String); });
+        const left = missing.filter((q) => !(state.solved[q.uid] || []).length).length;
+        status.textContent = left ? `Gemini skipped ${left} questions. Reload to try again.` : "Gemini answered the rest. It can be wrong, so check your notes.";
+        render();
+      } catch (err) {
+        status.textContent = `Gemini could not answer: ${err.message}. Reload to try again.`;
+      }
+    }
+
+    // Fills one card with its answer: sheet answer first, otherwise Gemini's.
+    function showAnswer(card, q) {
+      const fromSheet = q.type !== "Matching" && q.answer.length > 0;
+      const answers = fromSheet ? q.answer : (state.solved[q.uid] || []);
+      card.querySelectorAll("input, select, textarea").forEach((el) => { el.disabled = true; });
+      if (!answers.length) return;
+      const norm = (v) => String(v).trim().toLowerCase().replace(/\.$/, "");
+      const labels = card.querySelectorAll("label");
+      if (labels.length) {
+        const wanted = answers.map(norm);
+        labels.forEach((label, i) => {
+          const hit = wanted.includes(norm(label.querySelector("span").textContent));
+          label.querySelector("input").checked = hit;
+          if (!hit) return;
+          label.classList.remove("border-transparent");
+          label.classList.add("border-[#2d3b45]");
+          if (i < 4 && q.type !== "True/False") label.classList.add(`picked-${i}`);
+          label.querySelector("span").style.fontWeight = "700";
+        });
+      } else {
+        card.querySelectorAll('input[type="text"], textarea, select').forEach((el, i) => {
+          if (el.tagName === "SELECT") el.add(new Option(answers[i] || "", answers[i] || "", true, true));
+          else el.value = answers[i] || "";
+        });
+      }
+      const tag = document.createElement("div");
+      tag.className = "key-source text-xs text-[#556572] mt-2";
+      tag.textContent = fromSheet ? "Answer from your sheet" : "Answered by Gemini";
+      card.appendChild(tag);
+    }
 
     function parseTSV(rawText) {
       const lines = rawText
@@ -225,6 +289,7 @@
     async function askGemini(questions) {
       const res = await fetch("/api/grade", {
         method: "POST",
+        signal: AbortSignal.timeout(60000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ items: questions.map(toItem) })
       });
@@ -243,12 +308,23 @@
       return out;
     }
 
+    // The score updates by itself, so there is no Submit step.
+    function updateScore() {
+      const graded = state.questions.filter((q) => state.ai[q.uid]);
+      const earned = graded.reduce((n, q) => n + state.ai[q.uid].earned, 0);
+      const max = graded.reduce((n, q) => n + q.points, 0);
+      document.getElementById("liveScore").textContent = state.reveal
+        ? "Answers shown"
+        : `Score: ${Number(earned.toFixed(2))} / ${max} (${graded.length} of ${state.questions.length} graded)`;
+    }
+
     // Updates only one card's note, so typing in other boxes is not interrupted.
     function showNote(q, message) {
       const card = document.querySelector(`article[data-uid="${q.uid}"]`);
       if (!card) return;
       let box = card.querySelector(".ai-note");
       const ai = state.ai[q.uid];
+      updateScore();
       if (!message && !ai) { if (box) box.remove(); return; }
       if (!box) {
         box = document.createElement("div");
@@ -388,7 +464,12 @@
         card.dataset.uid = q.uid;
         container.appendChild(card);
         showNote(q);
+        if (state.reveal && !state.submitted) showAnswer(card, q);
       });
+      document.getElementById("revealBtn").textContent = state.reveal ? "Hide answers to practice" : "Show answers";
+      document.getElementById("revealBtn").hidden = state.submitted;
+      document.getElementById("submitQuizBtn").hidden = true;
+      updateScore();
     }
 
     function renderChoiceList(q) {
@@ -623,6 +704,7 @@
       state.responses = {};
       state.submitted = false;
       state.ai = {};
+      state.reveal = false;
       gradeRun++;
       Object.values(timers).forEach(clearTimeout);
       document.getElementById("aiStatus").textContent = "";
@@ -661,6 +743,7 @@
         submit.disabled = false;
         submit.style.opacity = "1";
         render();
+        answerAll();
       };
 
       const script = document.createElement("script");
@@ -675,6 +758,12 @@
       const q = card && state.questions.find((x) => x.uid === card.dataset.uid);
       if (!q) return;
       queueGrade(q, event.target.type === "checkbox" ? 2500 : 600);
+    });
+
+    document.getElementById("revealBtn").addEventListener("click", () => {
+      state.reveal = !state.reveal;
+      render();
+      window.scrollTo({ top: 0 });
     });
 
     loadSheet();
